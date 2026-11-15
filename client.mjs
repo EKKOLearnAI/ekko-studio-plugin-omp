@@ -247,7 +247,7 @@ async function mountResources(root, ctx, t) {
   if (skills) content.maxLength = 200000
   const check = el('label', '', 'omp-check'), enabled = el('input'); enabled.type = 'checkbox'; enabled.setAttribute('aria-label', t.enabledLabel)
   check.append(enabled, el('span', t.enabledLabel)); fields.append(check)
-  const actions = el('div', '', 'omp-buttons'), save = el('button', t.save); save.type = 'submit'
+  const actions = el('div', '', 'omp-buttons'), save = el('button', t.save); save.type = 'button'
   const values = () => JSON.stringify([name.value, description?.value, content.value, enabled.checked])
   const closeEditor = () => { editor.hidden = true; dialog.close(); editing = null; add.focus() }
   const cancelEdit = async () => {
@@ -395,8 +395,9 @@ async function mountResources(root, ctx, t) {
     }
   }
   search.oninput = renderList
-  editor.onsubmit = event => {
-    event.preventDefault()
+  const saveResource = event => {
+    event?.preventDefault()
+    if (busy || !editor.reportValidity()) return
     void operation(async () => {
       const input = { name: name.value.trim(), enabled: enabled.checked, source: editing?.source || 'global', ...(editing?.id ? { id: editing.id } : {}) }
       if (skills) Object.assign(input, { description: description.value, content: content.value })
@@ -409,6 +410,15 @@ async function mountResources(root, ctx, t) {
       await ctx.rpc.call(skills ? 'save-skill' : 'save-mcp', input)
       if (!disposed) { closeEditor(); await load() }
     }, t.savedResource)
+  }
+  // Studio permits scripts but blocks native form submission in plugin frames.
+  save.onclick = saveResource
+  editor.onsubmit = saveResource
+  editor.onkeydown = event => {
+    if (event.key === 'Enter' && !event.isComposing && event.target.tagName === 'INPUT' && event.target.type !== 'checkbox') {
+      event.preventDefault()
+      save.click()
+    }
   }
   await operation(load)
 }

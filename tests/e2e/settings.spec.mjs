@@ -55,10 +55,17 @@ test('discovers existing global files, labels legacy private entries, and keeps 
 })
 test.afterEach(async () => { for (const close of cleanup.reverse()) await close() })
 
-async function mount(page, view) {
+async function mount(page, view, sandboxed = false) {
   const source = await readFile(new URL('../../client.mjs', import.meta.url), 'utf8')
-  await page.setContent(`<style>:root{--text-primary:#222;--text-secondary:#666;--text-muted:#999;--border-color:#ddd;--bg-secondary:#f4f4f4;--bg-card:#fff;--bg-input:#fff;--success:#2e7d32;--accent-primary:#333}body{font:14px system-ui;color:var(--text-primary)}*{box-sizing:border-box}button,input,textarea{font:inherit;color:inherit;padding:7px;background:var(--bg-secondary);border:1px solid var(--border-color);border-radius:6px}button{cursor:pointer}</style><main id="root"></main>`)
-  await page.evaluate(async ({ source, view }) => {
+  const html = `<style>:root{--text-primary:#222;--text-secondary:#666;--text-muted:#999;--border-color:#ddd;--bg-secondary:#f4f4f4;--bg-card:#fff;--bg-input:#fff;--success:#2e7d32;--accent-primary:#333}body{font:14px system-ui;color:var(--text-primary)}*{box-sizing:border-box}button,input,textarea{font:inherit;color:inherit;padding:7px;background:var(--bg-secondary);border:1px solid var(--border-color);border-radius:6px}button{cursor:pointer}</style><main id="root"></main>`
+  let target = page
+  if (sandboxed) {
+    await page.setContent('<iframe sandbox="allow-scripts" style="width:100%;height:800px;border:0"></iframe>')
+    await page.locator('iframe').evaluate((frame, content) => { frame.srcdoc = content }, html)
+    target = await (await page.locator('iframe').elementHandle()).contentFrame()
+    await target.waitForSelector('#root', { state: 'attached' })
+  } else await page.setContent(html)
+  await target.evaluate(async ({ source, view }) => {
     const url = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }))
     window.confirmResult = true
     const module = await import(url)
@@ -66,6 +73,7 @@ async function mount(page, view) {
       rpc: { call: (name, input) => window.ompRpc(name, input) }, ui: { confirm: async () => window.confirmResult, notify() {}, navigate() {} } })
     URL.revokeObjectURL(url)
   }, { source, view })
+  return target
 }
 
 test('creates, edits, disables and removes skills with persisted content and cancellation', async ({ page }, testInfo) => {
@@ -172,4 +180,57 @@ test('keeps same-name skill sources separate and applies and resets regional app
   await page.screenshot({ path: testInfo.outputPath('mcp-regional-theme.png') })
   await page.evaluate(() => { for (const key of ['--theme-card-bg', '--theme-card-radius', '--theme-card-border', '--font-size-base', '--spacing-scale']) document.documentElement.style.removeProperty(key) })
   await expect.poll(appearance).toEqual({ radius: '8px', background: 'rgb(255, 255, 255)', border: 'rgb(221, 221, 221)', padding: '14px' })
+})
+
+for (const view of ['skills', 'mcp']) test(`creates and edits ${view} inside the Studio sandbox without native form submission`, async ({ page }, testInfo) => {
+  const errors = []
+  page.on('console', event => { if (event.type() === 'error') errors.push(event.text()) })
+  const frame = await mount(page, view, true)
+  await frame.getByRole('button', { name: view === 'skills' ? '添加 Skill' : '添加 MCP 服务', exact: true }).click()
+  await frame.getByRole('button', { name: '保存配置', exact: true }).click()
+  expect(await frame.getByRole('textbox', { name: '名称', exact: true }).evaluate(input => input.validity.valueMissing)).toBe(true)
+  const resources = () => fixture.call(view === 'skills' ? 'list-skills' : 'list-mcp', null)
+  expect((await resources())[view === 'skills' ? 'skills' : 'servers']).toHaveLength(0)
+  await frame.getByRole('textbox', { name: '名称', exact: true }).fill('sandbox-review')
+  if (view === 'skills') await frame.getByRole('textbox', { name: '描述', exact: true }).fill('Sandbox regression check')
+  const content = frame.getByRole('textbox', { name: view === 'skills' ? 'Skill 内容（Markdown）' : '服务配置（JSON）', exact: true })
+  await content.fill(view === 'skills' ? '# Sandbox review' : '{"type":"http","url":"https://example.com/mcp"}')
+  await frame.getByRole('button', { name: '保存配置', exact: true }).click()
+  await testInfo.attach('browser-console', { body: errors.join('\n'), contentType: 'text/plain' })
+  await expect(frame.getByRole('dialog')).toBeHidden({ timeout: 2000 })
+  expect((await resources())[view === 'skills' ? 'skills' : 'servers']).toHaveLength(1)
+  await frame.getByRole('button', { name: '编辑 sandbox-review', exact: true }).click()
+  if (view === 'mcp') {
+    await content.fill('{invalid')
+    await frame.getByRole('button', { name: '保存配置', exact: true }).click()
+    await expect(frame.getByRole('alert')).toBeVisible()
+    expect((await resources()).servers[0].config.url).toBe('https://example.com/mcp')
+  }
+  await content.fill(view === 'skills' ? '# Updated review' : '{"type":"http","url":"https://example.com/updated"}')
+  await frame.getByRole('button', { name: '保存配置', exact: true }).click()
+  await expect(frame.getByRole('dialog')).toBeHidden()
+  const [saved] = (await resources())[view === 'skills' ? 'skills' : 'servers']
+  if (view === 'skills') expect(saved.content).toBe('# Updated review')
+  else expect(saved.config.url).toBe('https://example.com/updated')
+  await frame.getByRole('button', { name: view === 'skills' ? '添加 Skill' : '添加 MCP 服务', exact: true }).click()
+  await frame.getByRole('textbox', { name: '名称', exact: true }).fill('keyboard-review')
+  if (view === 'skills') await frame.getByRole('textbox', { name: '描述', exact: true }).fill('Keyboard save')
+  await content.fill(view === 'skills' ? '# Keyboard review' : '{"type":"http","url":"https://example.com/keyboard"}')
+  await content.press('End')
+  await content.press('Enter')
+  await expect(frame.getByRole('dialog')).toBeVisible()
+  expect((await resources())[view === 'skills' ? 'skills' : 'servers']).toHaveLength(1)
+  await frame.getByRole('textbox', { name: '名称', exact: true }).press('Enter')
+  await expect(frame.getByRole('dialog')).toBeHidden()
+  expect((await resources())[view === 'skills' ? 'skills' : 'servers']).toHaveLength(2)
+  expect(errors).toEqual([])
+})
+
+test('saves runtime configuration inside the Studio sandbox', async ({ page }) => {
+  const frame = await mount(page, 'settings', true)
+  await frame.getByLabel('默认模型', { exact: true }).fill('custom/sandbox-model')
+  await frame.getByLabel('OMP 运行设置（JSON）').fill('{"thinkingLevel":"medium"}')
+  await frame.getByRole('button', { name: '保存配置', exact: true }).click()
+  await expect(frame.getByRole('status')).toHaveText('配置已保存')
+  expect(await fixture.call('get-settings', null)).toMatchObject({ defaultModel: 'custom/sandbox-model', config: { thinkingLevel: 'medium' } })
 })
