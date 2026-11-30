@@ -4,6 +4,14 @@ import { readFileSync, mkdirSync, writeFileSync, existsSync, readdirSync } from 
 import { join } from 'node:path'
 if (process.argv.includes('--version')) { console.log('18.19.0'); process.exit(0) }
 const directory = process.env.PI_CODING_AGENT_DIR
+if (process.argv[2] === 'usage') {
+  const data = process.argv[3] === 'accounts' ? { accounts: [{ provider: 'test', account: 'fixture' }] } : {
+    reports: [{ provider: 'test', metadata: { email: 'owner@example.test' },
+      limits: [{ id: 'week', label: 'Weekly', amount: { usedFraction: 0.4 }, window: { resetsAt: 1800000000000 } }] }],
+  }
+  console.log(JSON.stringify(data))
+  process.exit(0)
+}
 const models = JSON.parse(readFileSync(join(directory, 'models.yml'), 'utf8'))
 const model = Object.entries(models.providers).flatMap(([provider, value]) => value.models.map(model => ({ ...model, provider })))[0]
 const flag = name => process.argv[process.argv.indexOf(name) + 1]
@@ -22,6 +30,12 @@ createInterface({ input: process.stdin }).on('line', line => {
   else if (command.type === 'prompt') {
     response({ agentInvoked: true })
     send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'preview' } })
+    if (command.message === 'inspect-account') {
+      send({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop', content: [
+        { type: 'text', text: existsSync(join(directory, 'agent.db')) ? 'private login' : 'isolated turn' }] } })
+      send({ type: 'agent_end' })
+      return
+    }
     if (command.message === 'hold') return
     ++turns
     const config = JSON.parse(readFileSync(join(directory, 'config.yml'), 'utf8'))

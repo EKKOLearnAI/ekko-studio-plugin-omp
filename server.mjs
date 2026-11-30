@@ -1,3 +1,6 @@
+import { withNativeLock } from './native.mjs'
+import { accountEnvironment, hasAccountStore, ompAccounts, ompQuota } from './account.mjs'
+import { terminalAccount, terminalCommand } from './sdk/harness/agent-account.mjs'
 import { mkdir, readFile, writeFile, rm, access } from 'node:fs/promises'
 import { join, relative, isAbsolute, sep } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -22,26 +25,48 @@ async function configuration(directory, models, config, mcpServers) {
     writeFile(join(directory, 'mcp.json'), JSON.stringify({ mcpServers: mcpServers || {} }), { mode: 0o600 }),
   ])
 }
-async function start(executable, directory, workspace, config, signal, events, args = [], skills = false) {
+async function start(executable, directory, workspace, config, signal, events, args = [], skills = false, nativeAccount = false) {
   const rpc = new OmpRpc(executable, ['--mode', 'rpc-ui', '--no-extensions', ...(!skills ? ['--no-skills'] : []), '--config', join(directory, 'config.yml'), ...args], {
-    cwd: workspace, env: childEnvironment(directory), signal, onEvent: events,
+    cwd: workspace, env: { ...childEnvironment(directory), ...(nativeAccount ? accountEnvironment(directory) : {}) }, signal, onEvent: events,
   })
   try { await rpc.initialize(); return rpc } catch (error) { await rpc.close(); throw error }
 }
+function accountDirectory(dataDir, identity) {
+  return join(dataDir, 'accounts', accountKey(identity), 'agent')
+}
+
+// OMP loads models, MCP settings and its SQLite login from one agent directory.
+// Only native-signed-in Global runs need to share that directory; serialize their
+// transient configuration per account and remove it as soon as the child exits.
+async function withAgentDirectory(dataDir, identity, temporary, global, signal, action) {
+  const directory = accountDirectory(dataDir, identity)
+  if (!global || !await hasAccountStore(directory)) return action(temporary)
+  return withNativeLock(directory, async () => {
+    signal.throwIfAborted()
+    try { return await action(directory) }
+    finally {
+      await Promise.all(['config.yml', 'models.yml', 'mcp.json'].map(file => rm(join(directory, file), { force: true })))
+    }
+  })
+}
+
 async function catalog(ctx, identity, signal) {
   const settings = await readSettings(ctx, identity), executable = await selectedExecutable(ctx.paths.dataDir, settings.executable)
   if (!executable) return { status: 'not_installed', source: 'omp-rpc', scope: 'available', models: [] }
   const directory = join(ctx.paths.dataDir, 'catalog', accountKey(identity), randomUUID())
-  let rpc
-  try {
-    await configuration(directory, settings.models, settings.config)
-    rpc = await start(executable, directory, directory, settings.config, signal, undefined, ['--no-session', ...(settings.defaultModel ? ['--model', settings.defaultModel] : [])])
-    const value = await rpc.request('get_available_models', {}, 60000)
-    return { status: value.models.length ? 'ready' : 'auth_required', source: 'omp-rpc', scope: 'available',
-      models: value.models.map(model => ({ id: modelId(model), name: model.name || model.id, provider: model.provider,
-        isDefault: modelId(model) === settings.defaultModel, contextWindow: model.contextWindow, maxOutputTokens: model.maxTokens })),
-      ...(!value.models.length ? { message: 'Configure OMP models and credentials in Settings.' } : {}) }
-  } finally { await rpc?.close(); await rm(directory, { recursive: true, force: true }) }
+  return withAgentDirectory(ctx.paths.dataDir, identity, directory, true, signal, async agentDir => {
+    let rpc
+    try {
+      await configuration(agentDir, settings.models, settings.config)
+      await mkdir(directory, { recursive: true, mode: 0o700 })
+      rpc = await start(executable, agentDir, directory, settings.config, signal, undefined, ['--no-session', ...(settings.defaultModel ? ['--model', settings.defaultModel] : [])], false, agentDir !== directory)
+      const value = await rpc.request('get_available_models', {}, 60000)
+      return { status: value.models.length ? 'ready' : 'auth_required', source: 'omp-rpc', scope: 'available',
+        models: value.models.map(model => ({ id: modelId(model), name: model.name || model.id, provider: model.provider,
+          isDefault: modelId(model) === settings.defaultModel, contextWindow: model.contextWindow, maxOutputTokens: model.maxTokens })),
+        ...(!value.models.length ? { message: 'Configure OMP models and credentials in Settings.' } : {}) }
+    } finally { await rpc?.close(); await rm(directory, { recursive: true, force: true }) }
+  })
 }
 export function apply(ctx) {
   const dataDir = ctx.paths.dataDir
@@ -54,11 +79,29 @@ export function apply(ctx) {
   registerRpc(ctx, contract, 'list-mcp', async (_input, run) => { const result = await listResources(ctx, run.identity, 'mcp'); return { ...result, servers: visibleServers(result.servers) } })
   registerRpc(ctx, contract, 'save-mcp', (input, run) => saveServer(ctx, run.identity, input))
   registerRpc(ctx, contract, 'remove-mcp', (input, run) => removeResource(ctx, run.identity, 'mcp', input))
+  async function accountEngine(run) {
+    const executable = await selectedExecutable(dataDir, (await readSettings(ctx, run.identity)).executable)
+    const directory = accountDirectory(dataDir, run.identity)
+    if (executable) await mkdir(directory, { recursive: true, mode: 0o700 })
+    return { executable, directory }
+  }
   const registration = ctx.extensions.agents.register({
     id: 'omp', name: 'Oh My Pi', vendor: 'Stencil Labs', agentApiVersion: 1,
     description: 'OMP coding Agent with native global models and Studio scoped models.',
     getStatus: async run => { await mkdir(dataDir, { recursive: true, mode: 0o700 }); return engineStatus(dataDir, (await readSettings(ctx, run.identity)).executable, run.signal) },
     management: {
+      async getAccount(run) {
+        if (accountKey(run.identity) !== accountKey(ctx.identity)) throw new Error('Only the activating account and Profile can manage the native login.')
+        const { executable, directory } = await accountEngine(run)
+        if (!executable) return terminalAccount()
+        const accounts = await ompAccounts(executable, directory, run.signal)
+        return terminalAccount(terminalCommand([executable, 'login'], accountEnvironment(directory)), accounts.length > 0)
+      },
+      async getQuota(run) {
+        if (accountKey(run.identity) !== accountKey(ctx.identity)) throw new Error('Only the activating account and Profile can manage the native login.')
+        const { executable, directory } = await accountEngine(run)
+        return executable ? ompQuota(executable, directory, run.signal) : { windows: [] }
+      },
       settings: () => ({ viewId: 'skills' }),
       checkUpdate: async run => {
         const settings = await readSettings(ctx, run.identity), status = await engineStatus(dataDir, settings.executable, run.signal)
@@ -102,81 +145,83 @@ export function apply(ctx) {
                   ...(run.model.contextWindow ? { contextWindow: run.model.contextWindow } : {}), ...(run.model.outputLimit ? { maxTokens: run.model.outputLimit } : {}) }] } } }
               config = { ...config, modelRoles: { default: selected, smol: selected, slow: selected, plan: selected } }
             }
-            let rpc
-            try {
-              const resources = await runtimeResources(ctx, run.identity, directory, run.mcpServers, run.signal)
-              config.skills = { ...config.skills, enabled: true, enableCodexUser: false, enableClaudeUser: false, enableClaudeProject: false,
-                enablePiUser: false, enablePiProject: false, enableAgentsUser: false, enableAgentsProject: false,
-                customDirectories: [resources.skillDirectory, ...(Array.isArray(config.skills?.customDirectories) ? config.skills.customDirectories : [])] }
-              await configuration(directory, models, config, resources.mcpServers)
-              await mkdir(nativeDirectory, { recursive: true, mode: 0o700 })
-              const history = nativeFile ? '' : (await Promise.all(input.history.map(async message => `${message.role}: ${(await Promise.all(message.content.map(async part => part.type === 'text' ? part.text : `${part.type}: ${(await run.attachments.resolve(part.assetId)).localPath}`))).join('\n')}`))).join('\n')
-              const instructions = [...input.instructions.map(item => item.text), ...(history ? [`Previous Studio conversation:\n${history}`] : [])].join('\n\n')
-              const promptPath = join(directory, 'instructions.md')
-              await writeFile(promptPath, instructions, { mode: 0o600 })
-              const chunks = [], images = []
-              for (const part of input.input) {
-                if (part.type === 'text') chunks.push(part.text)
-                else if (part.type === 'image') images.push({ type: 'image', mimeType: part.mediaType, data: Buffer.from(await run.attachments.read(part.assetId)).toString('base64') })
-                else {
-                  const asset = await run.attachments.resolve(part.assetId)
-                  chunks.push(`Attached file ${JSON.stringify(part.name)} is available at ${JSON.stringify(asset.localPath)}. Read this file with your native tools before answering about its contents.`)
+            return withAgentDirectory(dataDir, run.identity, directory, run.mode === 'global', run.signal, async agentDir => {
+              let rpc
+              try {
+                const resources = await runtimeResources(ctx, run.identity, directory, run.mcpServers, run.signal)
+                config.skills = { ...config.skills, enabled: true, enableCodexUser: false, enableClaudeUser: false, enableClaudeProject: false,
+                  enablePiUser: false, enablePiProject: false, enableAgentsUser: false, enableAgentsProject: false,
+                  customDirectories: [resources.skillDirectory, ...(Array.isArray(config.skills?.customDirectories) ? config.skills.customDirectories : [])] }
+                await configuration(agentDir, models, config, resources.mcpServers)
+                await mkdir(nativeDirectory, { recursive: true, mode: 0o700 })
+                const history = nativeFile ? '' : (await Promise.all(input.history.map(async message => `${message.role}: ${(await Promise.all(message.content.map(async part => part.type === 'text' ? part.text : `${part.type}: ${(await run.attachments.resolve(part.assetId)).localPath}`))).join('\n')}`))).join('\n')
+                const instructions = [...input.instructions.map(item => item.text), ...(history ? [`Previous Studio conversation:\n${history}`] : [])].join('\n\n')
+                const promptPath = join(directory, 'instructions.md')
+                await writeFile(promptPath, instructions, { mode: 0o600 })
+                const chunks = [], images = []
+                for (const part of input.input) {
+                  if (part.type === 'text') chunks.push(part.text)
+                  else if (part.type === 'image') images.push({ type: 'image', mimeType: part.mediaType, data: Buffer.from(await run.attachments.read(part.assetId)).toString('base64') })
+                  else {
+                    const asset = await run.attachments.resolve(part.assetId)
+                    chunks.push(`Attached file ${JSON.stringify(part.name)} is available at ${JSON.stringify(asset.localPath)}. Read this file with your native tools before answering about its contents.`)
+                  }
                 }
-              }
-              let finalText = '', stopReason = 'stop', tokens = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, costUsd: null, isEstimated: false }, sawUsage = false
-              const assistant = new Map()
-              const events = async (frame, transport) => {
-                if (frame.type === 'message_update') {
-                  const event = frame.assistantMessageEvent
-                  if (event?.type === 'text_delta') await run.output.emit({ type: 'text.delta', text: event.delta })
-                  else if (event?.type === 'thinking_delta') await run.output.emit({ type: 'reasoning.summary.delta', text: event.delta })
-                } else if (frame.type === 'message_end' && frame.message?.role === 'assistant') {
-                  const message = frame.message
-                  if (message.stopReason === 'error' || message.stopReason === 'aborted') throw new Error(message.errorMessage || `OMP turn ${message.stopReason}`)
-                  finalText = partsText(message.content || []); stopReason = message.stopReason === 'length' ? 'length' : 'stop'
-                  assistant.set(frame.messageId || randomUUID(), message)
-                } else if (frame.type === 'tool_execution_start') await run.output.emit({ type: 'tool.started', callId: frame.toolCallId, name: frame.toolName, input: frame.args || {} })
-                else if (frame.type === 'tool_execution_end') {
-                  const encoded = JSON.stringify(frame.result ?? null)
-                  await run.output.emit(frame.isError ? { type: 'tool.failed', callId: frame.toolCallId, error: encoded.slice(0, 100000) }
-                    : { type: 'tool.completed', callId: frame.toolCallId, result: encoded.length > 100000 ? { truncated: true, text: encoded.slice(0, 100000) } : frame.result ?? null })
+                let finalText = '', stopReason = 'stop', tokens = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, costUsd: null, isEstimated: false }, sawUsage = false
+                const assistant = new Map()
+                const events = async (frame, transport) => {
+                  if (frame.type === 'message_update') {
+                    const event = frame.assistantMessageEvent
+                    if (event?.type === 'text_delta') await run.output.emit({ type: 'text.delta', text: event.delta })
+                    else if (event?.type === 'thinking_delta') await run.output.emit({ type: 'reasoning.summary.delta', text: event.delta })
+                  } else if (frame.type === 'message_end' && frame.message?.role === 'assistant') {
+                    const message = frame.message
+                    if (message.stopReason === 'error' || message.stopReason === 'aborted') throw new Error(message.errorMessage || `OMP turn ${message.stopReason}`)
+                    finalText = partsText(message.content || []); stopReason = message.stopReason === 'length' ? 'length' : 'stop'
+                    assistant.set(frame.messageId || randomUUID(), message)
+                  } else if (frame.type === 'tool_execution_start') await run.output.emit({ type: 'tool.started', callId: frame.toolCallId, name: frame.toolName, input: frame.args || {} })
+                  else if (frame.type === 'tool_execution_end') {
+                    const encoded = JSON.stringify(frame.result ?? null)
+                    await run.output.emit(frame.isError ? { type: 'tool.failed', callId: frame.toolCallId, error: encoded.slice(0, 100000) }
+                      : { type: 'tool.completed', callId: frame.toolCallId, result: encoded.length > 100000 ? { truncated: true, text: encoded.slice(0, 100000) } : frame.result ?? null })
+                  }
+                  else if (frame.type.endsWith?.('compaction_start')) await run.output.emit({ type: 'status', phase: 'compressing' })
+                  else if (frame.type === 'extension_ui_request') {
+                    if (frame.method === 'confirm') {
+                      const result = await run.interactions.approve({ operationId: frame.id, title: frame.title || 'OMP', details: frame.message || '' })
+                      transport.send({ type: 'extension_ui_response', id: frame.id, confirmed: result.outcome === 'approved' })
+                    } else if (['select', 'input', 'editor'].includes(frame.method)) {
+                      if (frame.secret) { transport.send({ type: 'extension_ui_response', id: frame.id, cancelled: true }); return }
+                      const result = await run.interactions.clarify({ question: frame.title || frame.message || 'OMP', ...(frame.options ? { choices: frame.options } : {}) })
+                      transport.send({ type: 'extension_ui_response', id: frame.id, ...(result.outcome === 'answered' ? { value: result.text } : { cancelled: true }) })
+                    } else if (['notify', 'setStatus'].includes(frame.method)) await run.output.emit({ type: 'status', phase: 'working', message: frame.message || frame.text || '' })
+                    else if (frame.method === 'form') transport.send({ type: 'extension_ui_response', id: frame.id, cancelled: true })
+                  }
                 }
-                else if (frame.type.endsWith?.('compaction_start')) await run.output.emit({ type: 'status', phase: 'compressing' })
-                else if (frame.type === 'extension_ui_request') {
-                  if (frame.method === 'confirm') {
-                    const result = await run.interactions.approve({ operationId: frame.id, title: frame.title || 'OMP', details: frame.message || '' })
-                    transport.send({ type: 'extension_ui_response', id: frame.id, confirmed: result.outcome === 'approved' })
-                  } else if (['select', 'input', 'editor'].includes(frame.method)) {
-                    if (frame.secret) { transport.send({ type: 'extension_ui_response', id: frame.id, cancelled: true }); return }
-                    const result = await run.interactions.clarify({ question: frame.title || frame.message || 'OMP', ...(frame.options ? { choices: frame.options } : {}) })
-                    transport.send({ type: 'extension_ui_response', id: frame.id, ...(result.outcome === 'answered' ? { value: result.text } : { cancelled: true }) })
-                  } else if (['notify', 'setStatus'].includes(frame.method)) await run.output.emit({ type: 'status', phase: 'working', message: frame.message || frame.text || '' })
-                  else if (frame.method === 'form') transport.send({ type: 'extension_ui_response', id: frame.id, cancelled: true })
+                const args = ['--session-dir', nativeDirectory, '--append-system-prompt', promptPath, ...(selected ? ['--model', selected] : []), ...(nativeFile ? ['--resume', join(run.paths.runtimeDir, nativeFile)] : [])]
+                rpc = await start(executable, agentDir, run.paths.workspaceDir, config, run.signal, events, args, true, agentDir !== directory)
+                run.lifecycle.add(() => rpc.close())
+                const state = await rpc.request('get_state')
+                if (state.sessionFile && inside(run.paths.runtimeDir, state.sessionFile)) {
+                  nativeFile = relative(run.paths.runtimeDir, state.sessionFile)
+                  await writeFile(pointer, JSON.stringify({ sessionFile: nativeFile }), { mode: 0o600 })
                 }
-              }
-              const args = ['--session-dir', nativeDirectory, '--append-system-prompt', promptPath, ...(selected ? ['--model', selected] : []), ...(nativeFile ? ['--resume', join(run.paths.runtimeDir, nativeFile)] : [])]
-              rpc = await start(executable, directory, run.paths.workspaceDir, config, run.signal, events, args, true)
-              run.lifecycle.add(() => rpc.close())
-              const state = await rpc.request('get_state')
-              if (state.sessionFile && inside(run.paths.runtimeDir, state.sessionFile)) {
-                nativeFile = relative(run.paths.runtimeDir, state.sessionFile)
-                await writeFile(pointer, JSON.stringify({ sessionFile: nativeFile }), { mode: 0o600 })
-              }
-              await rpc.request('set_cache_warming', { mode: 'off' })
-              if (run.model.reasoningEffort) await rpc.request('set_thinking_level', { level: ['none', 'disabled'].includes(run.model.reasoningEffort) ? 'off' : run.model.reasoningEffort })
-              await rpc.prompt(chunks.join('\n\n'), images)
-              await rpc.queue
-              if (rpc.failure) throw rpc.failure
-              for (const message of assistant.values()) {
-                if (!message.usage) continue
-                sawUsage = true; tokens.inputTokens += message.usage.input || 0; tokens.outputTokens += message.usage.output || 0
-                tokens.cacheReadTokens += message.usage.cacheRead || 0
-                if (message.usage.cost?.total > 0) tokens.costUsd = (tokens.costUsd || 0) + message.usage.cost.total
-              }
-              return { content: [{ type: 'text', text: finalText }], finishReason: stopReason, checkpoint: checkpoint(nativeFile), ...(sawUsage ? { usage: tokens } : {}) }
-            } catch (error) {
-              throw new Error(run.mode === 'scoped' ? String(error.message).split(run.model.token).join('[redacted]') : String(error.message))
-            } finally { await rpc?.close(); await rm(directory, { recursive: true, force: true }) }
+                await rpc.request('set_cache_warming', { mode: 'off' })
+                if (run.model.reasoningEffort) await rpc.request('set_thinking_level', { level: ['none', 'disabled'].includes(run.model.reasoningEffort) ? 'off' : run.model.reasoningEffort })
+                await rpc.prompt(chunks.join('\n\n'), images)
+                await rpc.queue
+                if (rpc.failure) throw rpc.failure
+                for (const message of assistant.values()) {
+                  if (!message.usage) continue
+                  sawUsage = true; tokens.inputTokens += message.usage.input || 0; tokens.outputTokens += message.usage.output || 0
+                  tokens.cacheReadTokens += message.usage.cacheRead || 0
+                  if (message.usage.cost?.total > 0) tokens.costUsd = (tokens.costUsd || 0) + message.usage.cost.total
+                }
+                return { content: [{ type: 'text', text: finalText }], finishReason: stopReason, checkpoint: checkpoint(nativeFile), ...(sawUsage ? { usage: tokens } : {}) }
+              } catch (error) {
+                throw new Error(run.mode === 'scoped' ? String(error.message).split(run.model.token).join('[redacted]') : String(error.message))
+              } finally { await rpc?.close(); await rm(directory, { recursive: true, force: true }) }
+            })
           },
         }
       },

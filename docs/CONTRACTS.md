@@ -129,3 +129,7 @@ SDK 与模板包含 host.browser.cdp 的权限和调用契约；OMP 自身没有
 
 SDK 同步包含完整单聊 `host.sessions.connect` 与 BOT `host.bots` 模块，复用宿主核心实时协议。
 OMP 自身仍只声明 agents/ui；需要调用这些宿主业务的插件应显式声明 api.read/api.write。
+
+## Agent 账号和用量
+
+原生 CLI 管理登录凭证。每个 Studio 用户和 Profile 使用独立的原生目录，路径为 `accounts/<账号与 Profile 的哈希>/agent`。登录、用量查询和 Global 对话使用同一份原生凭证。由于 OMP 从同一目录加载模型和 MCP 配置，有原生账号的 Global 对话会按该账号串行执行，结束后清理本轮配置。Scoped 对话使用独立的临时目录。用量行按原生供应商账号区分，只向当前激活插件的用户和 Profile 返回投影后的额度数据。

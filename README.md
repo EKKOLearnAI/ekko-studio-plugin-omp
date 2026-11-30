@@ -4,6 +4,8 @@
 Studio scoped 模型、流式输出、工具事件、附件、会话续接和引擎安装升级。
 插件 ID 保持 `omp`，Agent ID 保持 `plugin:omp/omp`。历史 Studio 内置安装改用独立插件更新时，数据命名空间保持不变。
 
+在 Agent 管理中选择「登录」即可为当前 Studio 用户和 Profile 登录原生 OMP。登录后可按供应商账号查看额度和重置时间，Global 对话使用同一账号。
+
 ## 开发和调试
 
 需要 Node.js 24+ 和支持插件独立 navigation、agent-settings 页面及 Agent API v1 的 Ekko Studio。仓库可以放在任意目录：
