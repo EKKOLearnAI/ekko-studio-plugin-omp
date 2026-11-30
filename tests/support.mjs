@@ -15,7 +15,8 @@ export async function setup(t) {
   t.after(() => { for (const name of names) { if (previous[name] === undefined) delete process.env[name]; else process.env[name] = previous[name] } })
   const methods = new Map(), records = new Map()
   let agent
-  const ctx = { paths: { dataDir: directory }, extensions: { rpc: { register(name, fn) { methods.set(name, fn) } },
+  const identity = { userId: 1, profile: 'work' }
+  const ctx = { identity, paths: { dataDir: directory }, extensions: { rpc: { register(name, fn) { methods.set(name, fn) } },
     agents: { register(value) { agent = value; return { dispose() {} } } },
     }, state: { plugin: { namespace(...parts) { const prefix = JSON.stringify(parts); return {
       async get(key) { return records.get(prefix + key) },
@@ -24,7 +25,6 @@ export async function setup(t) {
   }
   const dispose = apply(ctx)
   t.after(async () => { dispose(); await rm(directory, { recursive: true, force: true }) })
-  const identity = { userId: 1, profile: 'work' }
   const call = async (name, input, who = identity) => {
     validateModel(contract, contract.rpc[name].input, input)
     return validateModel(contract, contract.rpc[name].output, await methods.get(name)(input, { identity: who, signal: new AbortController().signal }))

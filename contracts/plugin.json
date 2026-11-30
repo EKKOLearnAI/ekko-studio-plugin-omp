@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "description": "OMP 设置、原生全局 Skill/MCP 文件管理、旧账号隔离资源和本地恢复格式。",
+  "description": "OMP 设置、原生全局 Skill/MCP 文件管理、账号隔离资源和本地恢复格式。原生 OAuth 凭证由 OMP 管理在 ctx.paths.dataDir/accounts/<accountKey>/agent/agent.db；插件不读取或写入该数据库的内部结构。",
   "models": {
     "empty": {
       "type": "null",

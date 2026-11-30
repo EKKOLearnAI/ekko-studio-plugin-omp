@@ -1,7 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { cp, chmod, mkdir, readFile } from 'node:fs/promises'
+import { cp, chmod, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { accountKey } from '../settings.mjs'
 import { setup } from './support.mjs'
 import contract from '../contracts/plugin.json' with { type: 'json' }
 import { validateModel } from '../sdk/harness/contracts.mjs'
@@ -89,4 +90,23 @@ test('each resumed turn applies current skill/MCP settings and removes temporary
   const next = await f.session.run(input, { ...f.run, identity: { ...f.run.identity, runId: 'run-2' } })
   assert.deepEqual(JSON.parse(next.content[0].text).skills, [])
   assert.deepEqual(JSON.parse(next.content[0].text).mcp, {})
+})
+
+test('login, quotas and Global turns share one identity store while Scoped stays isolated', async t => {
+  const f = await runtime(t), management = f.agent.management
+  const directory = join(f.directory, 'accounts', accountKey(f.identity), 'agent')
+  const before = await management.getAccount(f.run)
+  assert.equal(before.signedIn, false)
+  assert.ok(before.terminalCommand.includes(directory))
+  await writeFile(join(directory, 'agent.db'), 'fixture credentials')
+  assert.equal((await management.getAccount(f.run)).signedIn, true)
+  const quota = await management.getQuota(f.run)
+  assert.equal(quota.windows[0].usedPercent, 40)
+  assert.match(quota.windows[0].label, /owner@example.test/)
+  const input = { ...f.input, input: [{ type: 'text', text: 'inspect-account' }] }
+  assert.equal((await f.session.run(input, f.run)).content[0].text, 'private login')
+  const scoped = { ...f.run, mode: 'scoped', model: { model: 'gateway', apiMode: 'chat_completions', token: 'lease', baseUrl: 'http://127.0.0.1' } }
+  assert.equal((await f.session.run(input, scoped)).content[0].text, 'isolated turn')
+  for (const file of ['models.yml', 'config.yml', 'mcp.json']) await assert.rejects(readFile(join(directory, file)), { code: 'ENOENT' })
+  await assert.rejects(management.getQuota({ ...f.run, identity: { ...f.identity, profile: 'other' } }))
 })
