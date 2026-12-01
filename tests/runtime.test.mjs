@@ -110,3 +110,14 @@ test('login, quotas and Global turns share one identity store while Scoped stays
   for (const file of ['models.yml', 'config.yml', 'mcp.json']) await assert.rejects(readFile(join(directory, file)), { code: 'ENOENT' })
   await assert.rejects(management.getQuota({ ...f.run, identity: { ...f.identity, profile: 'other' } }))
 })
+
+test('ask turns load the approval extension and pass its exact operation to the host', async t => {
+  const f = await runtime(t), requests = []
+  for (const outcome of ['denied', 'approved']) {
+    const result = await f.session.run({ ...f.input, input: [{ type: 'text', text: 'approve-write' }] },
+      { ...f.run, permissionMode: 'ask', interactions: { ...f.run.interactions, async approve(request) { requests.push(request); return { outcome } } } })
+    assert.equal(result.content[0].text, outcome)
+  }
+  assert.match(requests[0].scopeKey, /^[a-f0-9]{64}$/)
+  assert.deepEqual(requests[0], requests[1])
+})

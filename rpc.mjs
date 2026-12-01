@@ -46,6 +46,9 @@ export class OmpRpc {
       return this.frame(JSON.parse(new TextDecoder('utf8', { fatal: true }).decode(Buffer.concat(chunk.parts))))
     }
     if (this.chunk) throw new Error('Interrupted OMP chunk sequence')
+    if (frame.type === 'available_commands_update') {
+      this.approvalGateReady = Array.isArray(frame.commands) && frame.commands.some(value => value.name === 'studio-approval-gate' && value.source === 'extension')
+    }
     if (frame.type === 'ready') { this.protocol = frame; this.readyResolve(frame); return }
     if (frame.type === 'response' && frame.id) {
       const pending = this.pending.get(frame.id)
