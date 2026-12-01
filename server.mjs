@@ -123,7 +123,7 @@ export function apply(ctx) {
       },
     },
     modes: { global: { listModels: run => catalog(ctx, run.identity, run.signal) }, scoped: { protocols: Object.keys(api) } },
-    features: { surfaces: ['chat', 'group-chat', 'workflow', 'api'], streaming: true, resume: true },
+    features: { surfaces: ['chat', 'group-chat', 'workflow', 'api'], streaming: true, resume: true, permissionModes: ['full_access'] },
     runtime: {
       async createSession(session) {
         let nativeFile = session.resumeState?.schemaVersion === 1 ? session.resumeState.data?.sessionFile : null
@@ -188,8 +188,12 @@ export function apply(ctx) {
                   else if (frame.type.endsWith?.('compaction_start')) await run.output.emit({ type: 'status', phase: 'compressing' })
                   else if (frame.type === 'extension_ui_request') {
                     if (frame.method === 'confirm') {
-                      const result = await run.interactions.approve({ operationId: frame.id, title: frame.title || 'OMP', details: frame.message || '' })
-                      transport.send({ type: 'extension_ui_response', id: frame.id, confirmed: result.outcome === 'approved' })
+                      if (run.permissionMode !== 'ask') {
+                        transport.send({ type: 'extension_ui_response', id: frame.id, confirmed: true })
+                      } else {
+                        const result = await run.interactions.approve({ operationId: frame.id, title: frame.title || 'OMP', details: frame.message || '' })
+                        transport.send({ type: 'extension_ui_response', id: frame.id, confirmed: result.outcome === 'approved' })
+                      }
                     } else if (['select', 'input', 'editor'].includes(frame.method)) {
                       if (frame.secret) { transport.send({ type: 'extension_ui_response', id: frame.id, cancelled: true }); return }
                       const result = await run.interactions.clarify({ question: frame.title || frame.message || 'OMP', ...(frame.options ? { choices: frame.options } : {}) })
