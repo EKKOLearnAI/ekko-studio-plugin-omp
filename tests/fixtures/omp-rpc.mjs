@@ -22,9 +22,16 @@ let turns = existsSync(sessionFile) ? Number(readFileSync(sessionFile, 'utf8')) 
 writeFileSync(sessionFile, String(turns))
 const send = value => process.stdout.write(JSON.stringify(value) + '\n')
 send({ type: 'ready', protocolVersion: 1, supportedProtocolVersions: [1, 2], maxFrameBytes: 1048576 })
+if (process.argv.includes('-e') && existsSync(flag('-e'))) {
+  send({ type: 'available_commands_update', commands: [{ name: 'studio-approval-gate', source: 'extension' }] })
+}
 send({ type: 'extension_ui_request', id: 'startup-secret', method: 'input', title: 'Private input', secret: true })
 createInterface({ input: process.stdin }).on('line', line => {
   const command = JSON.parse(line), response = data => send({ type: 'response', id: command.id, command: command.type, success: true, data })
+  if (command.type === 'extension_ui_response' && command.id === 'write') {
+    send({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: command.confirmed ? 'approved' : 'denied' }] } })
+    send({ type: 'agent_end' }); return
+  }
   if (command.type === 'get_available_models') response({ models: model ? [model] : [] })
   else if (command.type === 'get_state') response({ sessionFile, model })
   else if (command.type === 'prompt') {
@@ -34,6 +41,10 @@ createInterface({ input: process.stdin }).on('line', line => {
       send({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop', content: [
         { type: 'text', text: existsSync(join(directory, 'agent.db')) ? 'private login' : 'isolated turn' }] } })
       send({ type: 'agent_end' })
+      return
+    }
+    if (command.message === 'approve-write') {
+      send({ type: 'extension_ui_request', id: 'write', method: 'confirm', title: 'Studio · write', message: '{"path":"marker"}' })
       return
     }
     if (command.message === 'hold') return

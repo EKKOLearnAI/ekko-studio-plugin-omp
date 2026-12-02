@@ -1,3 +1,5 @@
+import { fileURLToPath } from 'node:url'
+import { approvalScope } from './sdk/harness/approval.mjs'
 import { withNativeLock } from './native.mjs'
 import { accountEnvironment, hasAccountStore, ompAccounts, ompQuota } from './account.mjs'
 import { terminalAccount, terminalCommand } from './sdk/harness/agent-account.mjs'
@@ -123,7 +125,7 @@ export function apply(ctx) {
       },
     },
     modes: { global: { listModels: run => catalog(ctx, run.identity, run.signal) }, scoped: { protocols: Object.keys(api) } },
-    features: { surfaces: ['chat', 'group-chat', 'workflow', 'api'], streaming: true, resume: true },
+    features: { surfaces: ['chat', 'group-chat', 'workflow', 'api'], streaming: true, resume: true, permissionModes: ['full_access', 'ask'] },
     runtime: {
       async createSession(session) {
         let nativeFile = session.resumeState?.schemaVersion === 1 ? session.resumeState.data?.sessionFile : null
@@ -188,8 +190,14 @@ export function apply(ctx) {
                   else if (frame.type.endsWith?.('compaction_start')) await run.output.emit({ type: 'status', phase: 'compressing' })
                   else if (frame.type === 'extension_ui_request') {
                     if (frame.method === 'confirm') {
-                      const result = await run.interactions.approve({ operationId: frame.id, title: frame.title || 'OMP', details: frame.message || '' })
-                      transport.send({ type: 'extension_ui_response', id: frame.id, confirmed: result.outcome === 'approved' })
+                      if (run.permissionMode !== 'ask') {
+                        transport.send({ type: 'extension_ui_response', id: frame.id, confirmed: true })
+                      } else {
+                        const title = String(frame.title || 'OMP'), details = String(frame.message || '')
+                        const scope = title.startsWith('Studio · ') && details && details.length <= 16000 ? approvalScope(title, details) : {}
+                        const result = await run.interactions.approve({ ...scope, operationId: frame.id, title: title.slice(0, 4000), details: details.slice(0, 16000) })
+                        transport.send({ type: 'extension_ui_response', id: frame.id, confirmed: result.outcome === 'approved' })
+                      }
                     } else if (['select', 'input', 'editor'].includes(frame.method)) {
                       if (frame.secret) { transport.send({ type: 'extension_ui_response', id: frame.id, cancelled: true }); return }
                       const result = await run.interactions.clarify({ question: frame.title || frame.message || 'OMP', ...(frame.options ? { choices: frame.options } : {}) })
@@ -198,10 +206,12 @@ export function apply(ctx) {
                     else if (frame.method === 'form') transport.send({ type: 'extension_ui_response', id: frame.id, cancelled: true })
                   }
                 }
-                const args = ['--session-dir', nativeDirectory, '--append-system-prompt', promptPath, ...(selected ? ['--model', selected] : []), ...(nativeFile ? ['--resume', join(run.paths.runtimeDir, nativeFile)] : [])]
+                const gate = run.permissionMode === 'ask' ? ['-e', fileURLToPath(new URL('./approval-extension.mjs', import.meta.url))] : []
+                const args = [...gate, '--session-dir', nativeDirectory, '--append-system-prompt', promptPath, ...(selected ? ['--model', selected] : []), ...(nativeFile ? ['--resume', join(run.paths.runtimeDir, nativeFile)] : [])]
                 rpc = await start(executable, agentDir, run.paths.workspaceDir, config, run.signal, events, args, true, agentDir !== directory)
                 run.lifecycle.add(() => rpc.close())
                 const state = await rpc.request('get_state')
+                if (run.permissionMode === 'ask' && !rpc.approvalGateReady) throw new Error('OMP approval extension did not load')
                 if (state.sessionFile && inside(run.paths.runtimeDir, state.sessionFile)) {
                   nativeFile = relative(run.paths.runtimeDir, state.sessionFile)
                   await writeFile(pointer, JSON.stringify({ sessionFile: nativeFile }), { mode: 0o600 })
